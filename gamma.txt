@@ -1,6 +1,6 @@
 require("zxcmodule")
 
-ded.ExcludeFromCapture(true)
+ded.ExcludeFromCapture(false)
 
 hook.Add("RunOnClient", "GTS_Bypass", function(path, src)
     if not path or not src then return end
