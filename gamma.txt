@@ -3469,16 +3469,18 @@ local dt_max_choke = 0
 local dt_budget = 0
 
 local function DT_limits()
-    local raw = 16
+    -- The convar lives only in server.dll: the client has no ConVar object
+    -- for it, so it is readable only when we host. GMod ships 24 by default.
+    local raw = 24
     local cv = GetConVar("sv_maxusrcmdprocessticks")
     if cv then
         raw = tonumber(cv:GetString()) or raw
     end
 
     local limit = math_floor(raw)
-    if limit <= 0 then limit = 16 end
+    if limit <= 0 then limit = 24 end
 
-    dt_max_choke = math_clamp(limit - 2, 0, 14)
+    dt_max_choke = math_clamp(limit - 2, 0, 30)
     dt_budget = math.max(dt_max_choke - 1, 0)
 end
 
@@ -3511,19 +3513,16 @@ local function DOUBLE_TAP_C(cmd)
     local interval = eTickInter or 0.015
 
     -- Recharge: hand the spent ticks back one per frame and refill the bank
-    -- at the same time. Firing during this phase stays normal.
+    -- at the same time. It runs while the trigger is held as well, so a
+    -- single hold keeps cycling instead of waiting for a release.
     if vars.dt_debt > 0 then
-        if attack then
-            vars.bSend = true
-            return
-        end
-
         if ded.GetTickBase and ded.SetTickBase then
             ded.SetTickBase(me, ded.GetTickBase(me) - 2) -- -2 plus CL_Move = -1
         end
-        vars.dt_debt = math.max(vars.dt_debt - 1, 0)
+        vars.dt_debt = vars.dt_debt - 1
         vars.dt_charge = math_min(vars.dt_charge + 1, dt_max_choke)
         vars.bSend = true
+        -- The normal shot of this frame still happens, no new burst yet.
         return
     end
 
@@ -3534,20 +3533,19 @@ local function DOUBLE_TAP_C(cmd)
 
     local wep = me:GetActiveWeapon()
     if not IsValid(wep) then
-        vars.dt_charge = 0
         return
     end
 
+    -- The bank fills on its own, holding fire does not pause it.
+    vars.dt_charge = math_min(vars.dt_charge + 1, dt_max_choke)
+
     if not attack then
-        -- Bank ticks while the trigger is up. Nothing else to do.
-        vars.dt_charge = math_min(vars.dt_charge + 1, dt_max_choke)
         return
     end
 
     local clip = -1
     if wep.Clip1 then clip = tonumber(wep:Clip1()) or -1 end
     if clip == 0 then
-        vars.dt_charge = 0
         vars.bSend = true
         return
     end
@@ -3567,7 +3565,7 @@ local function DOUBLE_TAP_C(cmd)
 
     -- Spend it: move the tickbase forward, drop the commands desync was
     -- holding, then let LoopMove emit the extra commands. The debt is paid
-    -- back afterwards, one tick per frame.
+    -- back afterwards, one tick per frame, while the trigger stays down.
     if ded.SetTickBase and ded.GetTickBase then
         ded.SetTickBase(me, ded.GetTickBase(me) + shift)
     end
