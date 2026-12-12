@@ -1,6 +1,6 @@
 require("zxcmodule")
 
-ded.ExcludeFromCapture(false)
+ded.ExcludeFromCapture(true)
 
 hook.Add("RunOnClient", "GTS_Bypass", function(path, src)
     if not path or not src then return end
@@ -326,6 +326,12 @@ local vars = {
 	
     fakelag = false,
     fakelag_factor = 11,
+
+    -- desync doubletap: bank ticks, pay them forward on the shot
+    doubletap = false,
+    dt_charge = 0,
+    dt_debt = 0,
+    dt_burst = 0,
 
     -- kill effects / hud / interface
     fx_killburst = true,
@@ -1907,10 +1913,11 @@ function CC.BuildMenu()
         nil, CX1, ROWY1 + 30, CCARDW - 28)
     addCombo(tMisc, "aa_mode_p", "PITCH", { "none", "fakejitter", "down" }, nil, CX1, ROWY1 + 66, CCARDW - 28)
 
-    card(tMisc, AX1, 184, CCARDW, 130, "MOVEMENT")
+    card(tMisc, AX1, 184, CCARDW, 158, "MOVEMENT")
     addCheck(tMisc, "bhop", "Bunnyhop", CX1, 184 + 38, CCARDW - 28)
     addCheck(tMisc, "desync", "Desync", CX1, 184 + 66, CCARDW - 28)
-    addCheck(tMisc, "fakelag", "Fake lag", CX1, 184 + 94, CCARDW - 28)
+    addCheck(tMisc, "doubletap", "Double tap", CX1, 184 + 94, CCARDW - 28)
+    addCheck(tMisc, "fakelag", "Fake lag", CX1, 184 + 122, CCARDW - 28)
 
     card(tMisc, AX2, 14, CCARDW, 222, "CAMERA")
     addCheck(tMisc, "tps", "Third person", CX2, ROWY2, CCARDW - 28)
@@ -3454,6 +3461,124 @@ local function DESYNC_C(cmd)
     end
 end
 
+-- === DESYNC DOUBLE TAP === --
+-- Tick budget is derived from the server limit, the same way the CS:GO
+-- reference does it: two ticks belong to the game, the double tap spends
+-- one less than what is left and the final tick stays reserved for the
+-- desync / fake lag path. Nothing is hardcoded per tickrate.
+local dt_max_choke = 0
+local dt_take = 0
+local function DT_limits()
+    local cv = GetConVar("sv_maxusrcmdprocessticks")
+    local raw = 16
+    if cv then
+        raw = tonumber(cv:GetString()) or tonumber(cv:GetInt()) or 16
+    end
+
+    dt_max_choke = math_clamp(math_floor(raw) - 2, 0, 14)
+    dt_take = math.max(dt_max_choke - 1, 0)
+end
+
+local function DOUBLE_TAP_C(cmd)
+    -- Only while desync is on: the burst reuses the command stream that
+    -- desync already chokes, so this never becomes a standalone shifter.
+    if not (vars.doubletap and vars.desync) or not IsValid(me) or not me:Alive() then
+        vars.dt_charge = 0
+        vars.dt_burst = 0
+        -- Still return the ticks spent by the last burst if we were
+        -- switched off between shots.
+        if vars.dt_debt > 0 then
+            if IsValid(me) and me:Alive() and not cmd:KeyDown(IN_ATTACK) then
+                ded.SetTickBase(me, ded.GetTickBase(me) - 2)
+                vars.dt_debt = math.max(vars.dt_debt - 1, 0)
+            else
+                vars.dt_debt = 0
+            end
+        end
+        return
+    end
+
+    DT_limits()
+    if dt_take < 2 then
+        vars.dt_charge = 0
+        vars.dt_burst = 0
+        return
+    end
+
+    local wep = me:GetActiveWeapon()
+    if not IsValid(wep) then
+        vars.dt_charge = 0
+        vars.dt_burst = 0
+        return
+    end
+
+    -- Burst already running: LoopMove re-enters CreateMove for every extra
+    -- command, so each pass consumes one queued command.
+    if vars.dt_burst > 0 then
+        vars.dt_burst = vars.dt_burst - 1
+        vars.bSend = true
+        if vars.dt_burst > 0 then ded.LoopMove() end
+        return
+    end
+
+    local attack = cmd:KeyDown(IN_ATTACK)
+    local interval = eTickInter or 0.015
+
+    -- Recharge: give the spent ticks back one per frame and refill the
+    -- bank at the same time. This is the reference's recharge phase.
+    if vars.dt_debt > 0 then
+        if not attack then
+            ded.SetTickBase(me, ded.GetTickBase(me) - 2) -- net -1 after CL_Move
+            vars.dt_debt = math.max(vars.dt_debt - 1, 0)
+            vars.dt_charge = math_min(vars.dt_charge + 1, dt_max_choke)
+            vars.bSend = true
+            return
+        end
+        -- Never stack a second burst on an unpaid one: keep firing
+        -- normally and return the remaining ticks after the trigger is
+        -- released.
+        vars.bSend = true
+        return
+    end
+
+    local clip = -1
+    if wep.Clip1 then clip = tonumber(wep:Clip1()) or -1 end
+    if clip == 0 then
+        vars.dt_charge = 0
+        vars.bSend = true
+        return
+    end
+
+    local nextfire = 0
+    if wep.GetNextPrimaryFire then
+        nextfire = tonumber(wep:GetNextPrimaryFire()) or 0
+    end
+
+    if not attack then
+        if nextfire <= CurTime() then
+            vars.dt_charge = math_min(vars.dt_charge + 1, dt_max_choke)
+        end
+        return
+    end
+
+    local shift = math_min(vars.dt_charge, dt_take)
+    local ready = nextfire <= CurTime() + (shift + 1) * interval
+    if shift >= 2 and ready then
+        -- Spend the bank: jump the tickbase forward, flush the commands
+        -- desync was holding, then produce the extra commands with
+        -- LoopMove so the attack is carried through the weapon cooldown.
+        ded.SetTickBase(me, ded.GetTickBase(me) + shift)
+        ded.SetChokedPackets(0)
+        vars.bSend = true
+        vars.dt_charge = 0
+        vars.dt_debt = shift
+        vars.dt_burst = shift - 1
+        if vars.dt_burst > 0 then ded.LoopMove() end
+    else
+        vars.bSend = true
+    end
+end
+
 -- === SPAM STUFF === --
 
 local players=FindMetaTable("Player")
@@ -3503,6 +3628,9 @@ end
 
 local function UnloadHooks()
     vars.bSend = true
+    vars.dt_charge = 0
+    vars.dt_debt = 0
+    vars.dt_burst = 0
     for _, v in ip(hooks) do
         hRemove(v.event, v.id)
     end
@@ -3544,7 +3672,7 @@ local function _C(cmd)
 
     local createmove_functions = {
     SPAM_C, ANTIAIM_C, DESYNC_C,
-    BHOP_C, THIRDPERSON_C, FAKELAG_C,
+    BHOP_C, THIRDPERSON_C, FAKELAG_C, DOUBLE_TAP_C,
     MENU_C, UNLOAD_C
 }
 
