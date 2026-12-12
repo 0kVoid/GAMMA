@@ -3462,82 +3462,85 @@ local function DESYNC_C(cmd)
 end
 
 -- === DESYNC DOUBLE TAP === --
--- Tick budget is derived from the server limit, the same way the CS:GO
--- reference does it: two ticks belong to the game, the double tap spends
--- one less than what is left and the final tick stays reserved for the
--- desync / fake lag path. Nothing is hardcoded per tickrate.
+-- Budget is taken from the server limit the same way the reference does:
+-- two ticks belong to the game itself, one more stays reserved for desync
+-- and fake lag, the rest is what a burst is allowed to spend.
 local dt_max_choke = 0
-local dt_take = 0
+local dt_budget = 0
+
 local function DT_limits()
-    local cv = GetConVar("sv_maxusrcmdprocessticks")
     local raw = 16
+    local cv = GetConVar("sv_maxusrcmdprocessticks")
     if cv then
-        raw = tonumber(cv:GetString()) or tonumber(cv:GetInt()) or 16
+        raw = tonumber(cv:GetString()) or raw
     end
 
-    dt_max_choke = math_clamp(math_floor(raw) - 2, 0, 14)
-    dt_take = math.max(dt_max_choke - 1, 0)
+    local limit = math_floor(raw)
+    if limit <= 0 then limit = 16 end
+
+    dt_max_choke = math_clamp(limit - 2, 0, 14)
+    dt_budget = math.max(dt_max_choke - 1, 0)
+end
+
+local function DT_reset()
+    vars.dt_charge = 0
+    vars.dt_debt = 0
+    vars.dt_burst = 0
 end
 
 local function DOUBLE_TAP_C(cmd)
-    -- Only while desync is on: the burst reuses the command stream that
-    -- desync already chokes, so this never becomes a standalone shifter.
-    if not (vars.doubletap and vars.desync) or not IsValid(me) or not me:Alive() then
-        vars.dt_charge = 0
-        vars.dt_burst = 0
-        -- Still return the ticks spent by the last burst if we were
-        -- switched off between shots.
-        if vars.dt_debt > 0 then
-            if IsValid(me) and me:Alive() and not cmd:KeyDown(IN_ATTACK) then
-                ded.SetTickBase(me, ded.GetTickBase(me) - 2)
-                vars.dt_debt = math.max(vars.dt_debt - 1, 0)
-            else
-                vars.dt_debt = 0
-            end
-        end
+    if not vars.doubletap or not IsValid(me) or not me:Alive() then
+        DT_reset()
         return
     end
 
     DT_limits()
-    if dt_take < 2 then
-        vars.dt_charge = 0
-        vars.dt_burst = 0
-        return
-    end
 
-    local wep = me:GetActiveWeapon()
-    if not IsValid(wep) then
-        vars.dt_charge = 0
-        vars.dt_burst = 0
-        return
-    end
-
-    -- Burst already running: LoopMove re-enters CreateMove for every extra
-    -- command, so each pass consumes one queued command.
+    -- Every looped CL_Move builds one more command and enters CreateMove
+    -- once, so the queue is consumed here, one command per pass.
     if vars.dt_burst > 0 then
         vars.dt_burst = vars.dt_burst - 1
         vars.bSend = true
-        if vars.dt_burst > 0 then ded.LoopMove() end
+        if vars.dt_burst > 0 and ded.LoopMove then
+            ded.LoopMove()
+        end
         return
     end
 
     local attack = cmd:KeyDown(IN_ATTACK)
     local interval = eTickInter or 0.015
 
-    -- Recharge: give the spent ticks back one per frame and refill the
-    -- bank at the same time. This is the reference's recharge phase.
+    -- Recharge: hand the spent ticks back one per frame and refill the bank
+    -- at the same time. Firing during this phase stays normal.
     if vars.dt_debt > 0 then
-        if not attack then
-            ded.SetTickBase(me, ded.GetTickBase(me) - 2) -- net -1 after CL_Move
-            vars.dt_debt = math.max(vars.dt_debt - 1, 0)
-            vars.dt_charge = math_min(vars.dt_charge + 1, dt_max_choke)
+        if attack then
             vars.bSend = true
             return
         end
-        -- Never stack a second burst on an unpaid one: keep firing
-        -- normally and return the remaining ticks after the trigger is
-        -- released.
+
+        if ded.GetTickBase and ded.SetTickBase then
+            ded.SetTickBase(me, ded.GetTickBase(me) - 2) -- -2 plus CL_Move = -1
+        end
+        vars.dt_debt = math.max(vars.dt_debt - 1, 0)
+        vars.dt_charge = math_min(vars.dt_charge + 1, dt_max_choke)
         vars.bSend = true
+        return
+    end
+
+    if dt_budget < 2 then
+        vars.dt_charge = 0
+        return
+    end
+
+    local wep = me:GetActiveWeapon()
+    if not IsValid(wep) then
+        vars.dt_charge = 0
+        return
+    end
+
+    if not attack then
+        -- Bank ticks while the trigger is up. Nothing else to do.
+        vars.dt_charge = math_min(vars.dt_charge + 1, dt_max_choke)
         return
     end
 
@@ -3554,28 +3557,28 @@ local function DOUBLE_TAP_C(cmd)
         nextfire = tonumber(wep:GetNextPrimaryFire()) or 0
     end
 
-    if not attack then
-        if nextfire <= CurTime() then
-            vars.dt_charge = math_min(vars.dt_charge + 1, dt_max_choke)
-        end
+    local shift = math_min(vars.dt_charge, dt_budget)
+    -- Spend only when the shift really covers the remaining cooldown,
+    -- otherwise the shot would be wasted and the ticks are kept.
+    if shift < 2 or nextfire > CurTime() + shift * interval then
+        vars.bSend = true
         return
     end
 
-    local shift = math_min(vars.dt_charge, dt_take)
-    local ready = nextfire <= CurTime() + (shift + 1) * interval
-    if shift >= 2 and ready then
-        -- Spend the bank: jump the tickbase forward, flush the commands
-        -- desync was holding, then produce the extra commands with
-        -- LoopMove so the attack is carried through the weapon cooldown.
+    -- Spend it: move the tickbase forward, drop the commands desync was
+    -- holding, then let LoopMove emit the extra commands. The debt is paid
+    -- back afterwards, one tick per frame.
+    if ded.SetTickBase and ded.GetTickBase then
         ded.SetTickBase(me, ded.GetTickBase(me) + shift)
-        ded.SetChokedPackets(0)
-        vars.bSend = true
-        vars.dt_charge = 0
-        vars.dt_debt = shift
-        vars.dt_burst = shift - 1
-        if vars.dt_burst > 0 then ded.LoopMove() end
-    else
-        vars.bSend = true
+    end
+    if ded.SetChokedPackets then ded.SetChokedPackets(0) end
+
+    vars.bSend = true
+    vars.dt_charge = 0
+    vars.dt_debt = shift
+    vars.dt_burst = shift - 1
+    if vars.dt_burst > 0 and ded.LoopMove then
+        ded.LoopMove()
     end
 end
 
@@ -3994,6 +3997,10 @@ local function watermark()
         { tostring(choked), "choked" },
         { string.format("%d/%d", cmd, up), "pkt" },
     }
+
+    if vars.doubletap then
+        table.insert(metrics, 1, { tostring(math.floor(tonumber(vars.dt_charge) or 0)), "dt" })
+    end
 
     -- measure so the bar always fits its content
     local title = "GAMMA"
