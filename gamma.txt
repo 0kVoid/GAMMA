@@ -334,6 +334,7 @@ local vars = {
     dt_burst = 0,
     dtpistol = false,
     dt_next = 0,
+    dt_click = 0,
 
     -- kill effects / hud / interface
     fx_killburst = true,
@@ -3496,6 +3497,7 @@ local function DT_reset()
     vars.dt_debt = 0
     vars.dt_burst = 0
     vars.dt_next = 0
+    vars.dt_click = 0
 end
 
 -- Takes the trigger away for this command, as if the mouse was released.
@@ -3558,7 +3560,16 @@ local function DOUBLE_TAP_C(cmd)
         vars.dt_charge = math_min(vars.dt_charge + 1, dt_max_choke)
         vars.bSend = true
         if pistol then
-            DT_hold_fire(cmd)
+            -- Right after the package: release, then one more press so the
+            -- weapon fires an extra shot and only then starts charging.
+            if vars.dt_click > 0 then
+                vars.dt_click = vars.dt_click - 1
+                if vars.dt_click > 0 then
+                    DT_hold_fire(cmd)
+                end
+            else
+                DT_hold_fire(cmd)
+            end
         end
         return
     end
@@ -3638,6 +3649,8 @@ local function DOUBLE_TAP_C(cmd)
     vars.dt_burst = shift - 1
     if pistol then
         vars.dt_next = CurTime() + DT_COOLDOWN
+        -- 2 = one released command, then the extra press, then charging.
+        vars.dt_click = 2
     end
     if vars.dt_burst > 0 and ded.LoopMove then
         ded.LoopMove()
