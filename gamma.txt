@@ -332,6 +332,8 @@ local vars = {
     dt_charge = 0,
     dt_debt = 0,
     dt_burst = 0,
+    dtpistol = false,
+    dt_next = 0,
 
     -- kill effects / hud / interface
     fx_killburst = true,
@@ -1583,7 +1585,7 @@ function CC.BuildMenu()
         rect(T.border, 1, HEAD, w - 2, 1)
         Txt("GAMMA", "Gamma.Tab", u(10), HEAD * 0.5, T.text,
             TEXT_ALIGN_LEFT, TEXT_ALIGN_CENTER)
-        Txt("v2.3", "Gamma.Small", w - u(38), HEAD * 0.5, T.dimmer,
+        Txt("v2.2", "Gamma.Small", w - u(38), HEAD * 0.5, T.dimmer,
             TEXT_ALIGN_RIGHT, TEXT_ALIGN_CENTER)
 
         -- content background
@@ -1684,15 +1686,16 @@ function CC.BuildMenu()
     end
 
     -- ---------------------------------------------------------- controls
-    local function addCheck(panel, key, label, x, y, w)
+    local function addCheck(panel, key, label, x, y, w, canUse)
         local b = vCreate("DButton", panel)
         b:SetPos(u(x), u(y))
         b:SetSize(u(w), u(26))
         b:SetText("")
         b.Paint = function(self, bw, bh)
-            if self:IsHovered() then rect(T.hover, 0, 0, bw, bh) end
+            local locked = canUse ~= nil and not canUse()
+            if self:IsHovered() and not locked then rect(T.hover, 0, 0, bw, bh) end
 
-            local on = vars[key] and true or false
+            local on = vars[key] and not locked
             local bs = u(12)
             local bx, by = u(2), (bh - bs) * 0.5
             rect(on and T.accent or T.field, bx, by, bs, bs)
@@ -1705,9 +1708,10 @@ function CC.BuildMenu()
             end
 
             Txt(label, "Gamma.Body", bx + bs + u(9), bh * 0.5,
-                on and T.text or T.dim, TEXT_ALIGN_LEFT, TEXT_ALIGN_CENTER)
+                (locked or not on) and T.dim or T.text, TEXT_ALIGN_LEFT, TEXT_ALIGN_CENTER)
         end
         b.DoClick = function()
+            if canUse ~= nil and not canUse() then return end
             vars[key] = not vars[key]
         end
         return b
@@ -1913,11 +1917,13 @@ function CC.BuildMenu()
         nil, CX1, ROWY1 + 30, CCARDW - 28)
     addCombo(tMisc, "aa_mode_p", "PITCH", { "none", "fakejitter", "down" }, nil, CX1, ROWY1 + 66, CCARDW - 28)
 
-    card(tMisc, AX1, 184, CCARDW, 158, "MOVEMENT")
+    card(tMisc, AX1, 184, CCARDW, 186, "MOVEMENT")
     addCheck(tMisc, "bhop", "Bunnyhop", CX1, 184 + 38, CCARDW - 28)
     addCheck(tMisc, "desync", "Desync", CX1, 184 + 66, CCARDW - 28)
     addCheck(tMisc, "doubletap", "Double tap", CX1, 184 + 94, CCARDW - 28)
-    addCheck(tMisc, "fakelag", "Fake lag", CX1, 184 + 122, CCARDW - 28)
+    addCheck(tMisc, "dtpistol", "DT pistol", CX1, 184 + 122, CCARDW - 28,
+        function() return vars.doubletap end)
+    addCheck(tMisc, "fakelag", "Fake lag", CX1, 184 + 150, CCARDW - 28)
 
     card(tMisc, AX2, 14, CCARDW, 222, "CAMERA")
     addCheck(tMisc, "tps", "Third person", CX2, ROWY2, CCARDW - 28)
@@ -3468,6 +3474,9 @@ end
 local dt_max_choke = 0
 local dt_budget = 0
 
+-- Pause after a package, so the game has time to settle before the next one.
+local DT_COOLDOWN = 0.5
+
 local function DT_limits()
     local raw = 16
     local cv = GetConVar("sv_maxusrcmdprocessticks")
@@ -3486,21 +3495,44 @@ local function DT_reset()
     vars.dt_charge = 0
     vars.dt_debt = 0
     vars.dt_burst = 0
+    vars.dt_next = 0
+end
+
+-- Takes the trigger away for this command, as if the mouse was released.
+local function DT_hold_fire(cmd)
+    if cmd.RemoveKey then
+        cmd:RemoveKey(IN_ATTACK)
+        return
+    end
+
+    local btns = cmd:GetButtons()
+    if bit.band(btns, IN_ATTACK) ~= 0 then
+        cmd:SetButtons(bit.band(btns, bit.bnot(IN_ATTACK)))
+    end
 end
 
 local function DOUBLE_TAP_C(cmd)
     if not vars.doubletap or not IsValid(me) or not me:Alive() then
+        -- DT pistol is a helper of double tap, it never runs on its own.
+        vars.dtpistol = false
         DT_reset()
         return
     end
 
     DT_limits()
 
+    local pistol = vars.dtpistol
+
     -- Every looped CL_Move builds one more command and enters CreateMove
-    -- once, so the queue is consumed here, one command per pass.
+    -- once, so the queue is consumed here, one command per pass. In pistol
+    -- mode every other pass drops the trigger, so semi autos see a fresh
+    -- click instead of a held button.
     if vars.dt_burst > 0 then
         vars.dt_burst = vars.dt_burst - 1
         vars.bSend = true
+        if pistol and vars.dt_burst % 2 == 1 then
+            DT_hold_fire(cmd)
+        end
         if vars.dt_burst > 0 and ded.LoopMove then
             ded.LoopMove()
         end
@@ -3511,9 +3543,10 @@ local function DOUBLE_TAP_C(cmd)
     local interval = eTickInter or 0.015
 
     -- Recharge: hand the spent ticks back one per frame and refill the bank
-    -- at the same time. Firing during this phase stays normal.
+    -- at the same time. In pistol mode the trigger stays released for the
+    -- whole phase, so the weapon does not spray while it is filling up.
     if vars.dt_debt > 0 then
-        if attack then
+        if attack and not pistol then
             vars.bSend = true
             return
         end
@@ -3524,6 +3557,17 @@ local function DOUBLE_TAP_C(cmd)
         vars.dt_debt = math.max(vars.dt_debt - 1, 0)
         vars.dt_charge = math_min(vars.dt_charge + 1, dt_max_choke)
         vars.bSend = true
+        if pistol then
+            DT_hold_fire(cmd)
+        end
+        return
+    end
+
+    -- Recovery window after a package: nothing may start a new one yet.
+    if pistol and CurTime() < (vars.dt_next or 0) then
+        vars.dt_charge = math_min(vars.dt_charge + 1, dt_max_choke)
+        vars.bSend = true
+        DT_hold_fire(cmd)
         return
     end
 
@@ -3549,6 +3593,18 @@ local function DOUBLE_TAP_C(cmd)
     if clip == 0 then
         vars.dt_charge = 0
         vars.bSend = true
+        if pistol then
+            DT_hold_fire(cmd)
+        end
+        return
+    end
+
+    -- Pistol mode only shoots with a full package, the trigger stays
+    -- released until then.
+    if pistol and vars.dt_charge < dt_budget then
+        vars.dt_charge = math_min(vars.dt_charge + 1, dt_max_choke)
+        vars.bSend = true
+        DT_hold_fire(cmd)
         return
     end
 
@@ -3562,6 +3618,9 @@ local function DOUBLE_TAP_C(cmd)
     -- otherwise the shot would be wasted and the ticks are kept.
     if shift < 2 or nextfire > CurTime() + shift * interval then
         vars.bSend = true
+        if pistol then
+            DT_hold_fire(cmd)
+        end
         return
     end
 
@@ -3577,6 +3636,9 @@ local function DOUBLE_TAP_C(cmd)
     vars.dt_charge = 0
     vars.dt_debt = shift
     vars.dt_burst = shift - 1
+    if pistol then
+        vars.dt_next = CurTime() + DT_COOLDOWN
+    end
     if vars.dt_burst > 0 and ded.LoopMove then
         ded.LoopMove()
     end
@@ -3634,6 +3696,7 @@ local function UnloadHooks()
     vars.dt_charge = 0
     vars.dt_debt = 0
     vars.dt_burst = 0
+    vars.dt_next = 0
     for _, v in ip(hooks) do
         hRemove(v.event, v.id)
     end
