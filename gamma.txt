@@ -1583,7 +1583,7 @@ function CC.BuildMenu()
         rect(T.border, 1, HEAD, w - 2, 1)
         Txt("GAMMA", "Gamma.Tab", u(10), HEAD * 0.5, T.text,
             TEXT_ALIGN_LEFT, TEXT_ALIGN_CENTER)
-        Txt("v2.2", "Gamma.Small", w - u(38), HEAD * 0.5, T.dimmer,
+        Txt("v2.3", "Gamma.Small", w - u(38), HEAD * 0.5, T.dimmer,
             TEXT_ALIGN_RIGHT, TEXT_ALIGN_CENTER)
 
         -- content background
